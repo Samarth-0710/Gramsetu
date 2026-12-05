@@ -1,0 +1,22 @@
+{
+  "name": "gramsetu-registration",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1 --strictPort",
+    "build": "vite build",
+    "test": "node --test tests/*.test.js",
+    "demo": "node tests/browser.mjs"
+  },
+  "dependencies": {
+    "@echogarden/espeak-ng-emscripten": "^0.3.5",
+    "@indic-transliteration/sanscript": "^1.3.3",
+    "@tesseract.js-data/eng": "^1.0.0",
+    "@tesseract.js-data/kan": "^1.0.0",
+    "pdf-lib": "^1.17.1",
+    "pdfjs-dist": "^5.4.624",
+    "playwright": "^1.65.2",
+    "tesseract.js": "6.0.1",
+    "vite": "^7.3.8"
+  }
+}

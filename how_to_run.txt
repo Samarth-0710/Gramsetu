@@ -1,0 +1,15 @@
+1. Backend (FastAPI on port 8000):
+cd backend
+./.venv/bin/uvicorn main:app --reload --port 8000
+
+2. Unified Frontend (React + Vite on port 5173, includes integrated Voice PDF Form Fill):
+cd frontend
+npm install
+npm run dev
+# Open http://127.0.0.1:5173/
+
+3. Standalone pm-kisan-form tests & build:
+cd features/pm-kisan-form
+npm ci
+npm test
+npm run build

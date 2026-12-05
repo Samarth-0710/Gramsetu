@@ -1,0 +1,28 @@
+# Environment variables (keep example templates)
+.env
+.env.*
+**/.env
+**/.env.*
+!.env.example
+!**/.env.example
+
+# Build outputs & caches
+dist/
+**/dist/
+build/
+**/build/
+node_modules/
+**/node_modules/
+.venv/
+**/.venv/
+__pycache__/
+**/__pycache__/
+*.pyc
+.DS_Store
+
+# Local models, temporary uploads, OCR & test artifacts
+**/.speech-models/
+tmp/
+**/tmp/
+uploads/
+**/uploads/
