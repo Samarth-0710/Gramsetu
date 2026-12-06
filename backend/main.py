@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -8,15 +9,21 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import httpx
 import requests
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from twilio.base.exceptions import TwilioRestException
 from twilio.rest import Client
 
 load_dotenv(Path(__file__).with_name(".env"), override=True)
+
+OCR_SERVICE_URL = (os.getenv("OCR_SERVICE_URL") or "http://127.0.0.1:8001").rstrip("/")
+DATA_DIR = Path(__file__).with_name("data")
+SCHEMES_FILE = DATA_DIR / "schemes.json"
 
 app = FastAPI(title="GramSetu Voice Welfare & Grama One Prep API", version="1.0.0")
 
@@ -25,6 +32,8 @@ app.add_middleware(
     allow_origins=[
         "http://localhost:5173",
         "http://127.0.0.1:5173",
+        "http://localhost:3001",
+        "http://127.0.0.1:3001",
     ],
     allow_credentials=True,
     allow_methods=["*"],
@@ -72,8 +81,8 @@ SCHEME_CATALOG: list[dict[str, Any]] = [
         "sla_days": 30,
         "required_documents": [
             "Aadhaar Card",
+            "PAN Card",
             "RTC / Pahani / Land Record",
-            "Aadhaar-Seeded Bank Account",
         ],
         "supports_voice_form": True,
     },
@@ -868,3 +877,345 @@ def api_notify(req: NotifyRequest) -> dict[str, Any]:
         "preview": stages_meta[0]["body"],
         "stages": results,
     }
+
+
+# ==============================================================================
+# /scheme-assistant Endpoints (PMJDY, e-Shram, Devaraj Urs + OCR/PDF)
+# ==============================================================================
+
+class MatchFormRequest(BaseModel):
+    query: str = ""
+    language: str = "en-IN"
+
+
+class CollectFormRequest(BaseModel):
+    scheme_id: str
+
+
+class CheckMismatchRequest(BaseModel):
+    documents: dict[str, dict[str, Any]] = {}
+
+
+class FillOfficialPdfRequest(BaseModel):
+    values: dict[str, Any] = {}
+    photo_base64: str | None = None
+    render_previews: bool = True
+
+
+def _load_assistant_schemes() -> list[dict[str, Any]]:
+    if not SCHEMES_FILE.exists():
+        return []
+    raw = json.loads(SCHEMES_FILE.read_text(encoding="utf-8"))
+    return raw.get("schemes") or []
+
+
+def _find_assistant_scheme(scheme_id: str) -> dict[str, Any]:
+    target = (scheme_id or "").strip().lower()
+    for scheme in _load_assistant_schemes():
+        if scheme.get("id", "").lower() == target:
+            return scheme
+    raise HTTPException(status_code=404, detail=f"Scheme '{scheme_id}' not found.")
+
+
+@app.post("/api/match-form")
+def api_match_form(req: MatchFormRequest) -> dict[str, Any]:
+    schemes = _load_assistant_schemes()
+    q = (req.query or "").strip().lower()
+    scored: list[tuple[int, dict[str, Any]]] = []
+    for scheme in schemes:
+        score = 0
+        if scheme["id"].lower() in q:
+            score += 10
+        if scheme["name"].lower() in q:
+            score += 8
+        for kw in scheme.get("keywords", []):
+            if kw.lower() in q:
+                score += 2
+        if q and any(w in scheme.get("category", "").lower() for w in q.split() if len(w) > 3):
+            score += 1
+        scored.append((score, scheme))
+
+    scored.sort(key=lambda item: item[0], reverse=True)
+    best_score, best_scheme = scored[0] if scored else (0, None)
+    ranked = [item[1] for item in scored]
+    return {
+        "query": req.query,
+        "language": req.language,
+        "matched_scheme": best_scheme if best_score > 0 else None,
+        "schemes": ranked,
+    }
+
+
+@app.post("/api/collect-form")
+def api_collect_form(req: CollectFormRequest) -> dict[str, Any]:
+    scheme = _find_assistant_scheme(req.scheme_id)
+    pdf_path = DATA_DIR / (scheme.get("official_pdf_path") or "")
+    has_pdf = bool(scheme.get("official_pdf_path")) and pdf_path.exists()
+    return {
+        "scheme": scheme,
+        "has_pdf": has_pdf,
+        "official_pdf_url": f"/api/official-pdf/{scheme['id']}" if has_pdf else None,
+    }
+
+
+@app.get("/api/official-pdf/{scheme_id}")
+def api_official_pdf(scheme_id: str) -> Response:
+    scheme = _find_assistant_scheme(scheme_id)
+    rel_path = scheme.get("official_pdf_path")
+    if not rel_path:
+        raise HTTPException(status_code=404, detail="No PDF template configured for this scheme.")
+    pdf_path = DATA_DIR / rel_path
+    if not pdf_path.exists():
+        raise HTTPException(status_code=404, detail=f"PDF template missing at {rel_path}.")
+    return Response(
+        content=pdf_path.read_bytes(),
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'inline; filename="{scheme["id"]}_official.pdf"'},
+    )
+
+
+def _normalize_cmp_name(value: str) -> str:
+    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9\s]", " ", (value or "").lower())).strip()
+
+
+def _levenshtein(a: str, b: str) -> int:
+    if a == b:
+        return 0
+    if not a:
+        return len(b)
+    if not b:
+        return len(a)
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, start=1):
+        curr = [i]
+        for j, cb in enumerate(b, start=1):
+            cost = 0 if ca == cb else 1
+            curr.append(min(curr[-1] + 1, prev[j] + 1, prev[j - 1] + cost))
+        prev = curr
+    return prev[-1]
+
+
+def _names_equivalent(name_a: str, name_b: str) -> bool:
+    norm_a = _normalize_cmp_name(name_a)
+    norm_b = _normalize_cmp_name(name_b)
+    if not norm_a or not norm_b:
+        return True
+    if norm_a == norm_b:
+        return True
+    compact_a = norm_a.replace(" ", "")
+    compact_b = norm_b.replace(" ", "")
+    if compact_a == compact_b:
+        return True
+    # Ignore single-character OCR visual confusions (e.g. 'l'/'i'/'1') on long names
+    if min(len(compact_a), len(compact_b)) >= 7 and compact_a[0] == compact_b[0]:
+        ocr_a = compact_a.replace("i", "l").replace("1", "l").replace("0", "o")
+        ocr_b = compact_b.replace("i", "l").replace("1", "l").replace("0", "o")
+        if ocr_a == ocr_b or _levenshtein(ocr_a, ocr_b) <= 1:
+            return True
+    return False
+
+
+def _is_institutional_name_noise(value: str) -> bool:
+    s = re.sub(r"\s+", " ", (value or "").lower()).strip()
+    if not s:
+        return True
+    if re.search(
+        r"(?:^|\b)(?:government|govemment|goverment|govt|india|indi|bharat|sarkar|republic|department|authority|uidai|unique|identification|aadhaar|permanent|account|income|tax|certificate|karnataka|of|the|and|for|from)(?:\b|$)",
+        s,
+    ):
+        return True
+    if re.search(r"\bgov[a-z]{2,10}\b|\bindi[a-z]{0,3}\b|\bof\s+[a-z]{2,}", s):
+        return True
+    return False
+
+
+@app.post("/api/check-mismatch")
+def api_check_mismatch(req: CheckMismatchRequest) -> dict[str, Any]:
+    docs = req.documents or {}
+    name_fields = [
+        ("full_name", ("full_name", "name")),
+        ("father_spouse_name", ("father_spouse_name", "father_name", "spouse_name")),
+        ("mother_name", ("mother_name",)),
+    ]
+
+    mismatches: list[dict[str, Any]] = []
+    canonical_name = ""
+    max_compared = 0
+
+    for field_id, keys in name_fields:
+        entries: list[tuple[str, str, str]] = []
+        for doc_key, doc_data in docs.items():
+            fields = doc_data.get("fields") if isinstance(doc_data.get("fields"), dict) else doc_data
+            if not isinstance(fields, dict):
+                continue
+            raw_name = ""
+            for k in keys:
+                val = str(fields.get(k) or "").strip()
+                if val:
+                    raw_name = val
+                    break
+            if raw_name and not _is_institutional_name_noise(raw_name):
+                entries.append((doc_key, raw_name, _normalize_cmp_name(raw_name)))
+
+        max_compared = max(max_compared, len(entries))
+        if field_id == "full_name" and entries:
+            canonical_name = entries[0][1]
+
+        if len(entries) >= 2:
+            base_doc, base_raw, base_norm = entries[0]
+            base_tokens = " ".join(sorted(base_norm.split()))
+            for doc_key, raw_val, norm_val in entries[1:]:
+                if not _names_equivalent(base_raw, raw_val):
+                    tok_val = " ".join(sorted(norm_val.split()))
+                    issue = (
+                        "Initial / word-order swap across documents"
+                        if tok_val == base_tokens
+                        else "Name change / spelling discrepancy across documents"
+                    )
+                    mismatches.append(
+                        {
+                            "field": field_id,
+                            "docA": base_doc,
+                            "valueA": base_raw,
+                            "docB": doc_key,
+                            "valueB": raw_val,
+                            "issue": issue,
+                        }
+                    )
+
+    return {
+        "has_mismatch": len(mismatches) > 0,
+        "canonical_name": canonical_name,
+        "mismatches": mismatches,
+        "checked_names_count": max_compared,
+        "checked_documents": list(docs.keys()),
+        "stored_on_disk": False,
+    }
+
+
+def _ocr_unreachable_error() -> HTTPException:
+    return HTTPException(
+        status_code=503,
+        detail=(
+            "OCR/PDF helper service is not running on port 8001. "
+            "Start it with: cd backend && ./.venv-ocr/bin/uvicorn ocr_service:app --port 8001 "
+            "(you can still pick files and fill fields by voice or keyboard)."
+        ),
+    )
+
+
+@app.post("/api/fill-official-pdf/{scheme_id}")
+async def api_fill_official_pdf(
+    scheme_id: str,
+    req: FillOfficialPdfRequest,
+    download: int = Query(0),
+) -> Any:
+    scheme = _find_assistant_scheme(scheme_id)
+    rel_path = scheme.get("official_pdf_path")
+    if not rel_path:
+        raise HTTPException(status_code=404, detail="Scheme has no fillable PDF template.")
+    pdf_path = DATA_DIR / rel_path
+    if not pdf_path.exists():
+        raise HTTPException(status_code=404, detail=f"Template file missing: {rel_path}")
+
+    pdf_b64 = base64.b64encode(pdf_path.read_bytes()).decode("ascii")
+    values = req.values or {}
+    widget_fields: dict[str, Any] = {}
+    placements: list[dict[str, Any]] = []
+
+    for field in scheme.get("fields", []):
+        fid = field["id"]
+        val = values.get(fid)
+        if val is None or not str(val).strip():
+            continue
+        str_val = str(val).strip()
+        if field.get("widgetName"):
+            widget_fields[field["widgetName"]] = str_val
+        if field.get("pdf"):
+            placements.append(
+                {
+                    "id": fid,
+                    "widgetName": field.get("widgetName") or "",
+                    "value": str_val,
+                    **field["pdf"],
+                }
+            )
+
+    payload = {
+        "pdf_base64": pdf_b64,
+        "fields": widget_fields,
+        "placements": placements,
+        "photo_base64": req.photo_base64,
+        "photo_box": scheme.get("photoBox"),
+        "render_previews": req.render_previews and not bool(download),
+    }
+
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            ocr_resp = await client.post(
+                f"{OCR_SERVICE_URL}/fill-pdf",
+                params={"download": download},
+                json=payload,
+            )
+    except httpx.RequestError as exc:
+        raise _ocr_unreachable_error() from exc
+
+    if not ocr_resp.is_success:
+        raise HTTPException(status_code=ocr_resp.status_code, detail=ocr_resp.text)
+
+    if download:
+        out_name = scheme.get("official_pdf_filename") or f"{scheme['id']}_Filled.pdf"
+        return Response(
+            content=ocr_resp.content,
+            media_type="application/pdf",
+            headers={"Content-Disposition": f'attachment; filename="{out_name}"'},
+        )
+
+    res_json = ocr_resp.json()
+    res_json["scheme_id"] = scheme["id"]
+    res_json["filename"] = scheme.get("official_pdf_filename") or f"{scheme['id']}_Filled.pdf"
+    return res_json
+
+
+async def _proxy_upload_to_ocr(endpoint: str, file: UploadFile, extra_data: dict[str, str] | None = None) -> Any:
+    raw = await file.read()
+    files = {"file": (file.filename or "upload.bin", raw, file.content_type or "application/octet-stream")}
+    try:
+        async with httpx.AsyncClient(timeout=45.0) as client:
+            resp = await client.post(f"{OCR_SERVICE_URL}{endpoint}", files=files, data=extra_data or {})
+    except httpx.RequestError as exc:
+        raise _ocr_unreachable_error() from exc
+    if not resp.is_success:
+        raise HTTPException(status_code=resp.status_code, detail=resp.text)
+    return resp.json()
+
+
+@app.post("/api/ocr")
+@app.post("/ocr")
+async def proxy_ocr(file: UploadFile = File(...), doc_type: str = Form("auto")) -> Any:
+    return await _proxy_upload_to_ocr("/ocr", file, {"doc_type": doc_type})
+
+
+@app.post("/inspect-pdf")
+@app.post("/api/inspect-pdf")
+async def proxy_inspect_pdf(file: UploadFile = File(...)) -> Any:
+    return await _proxy_upload_to_ocr("/inspect-pdf", file)
+
+
+@app.post("/fill-pdf")
+async def proxy_fill_pdf(request: Request, download: int = Query(0)) -> Any:
+    body = await request.json()
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            resp = await client.post(f"{OCR_SERVICE_URL}/fill-pdf", params={"download": download}, json=body)
+    except httpx.RequestError as exc:
+        raise _ocr_unreachable_error() from exc
+    if not resp.is_success:
+        raise HTTPException(status_code=resp.status_code, detail=resp.text)
+    if download:
+        return Response(
+            content=resp.content,
+            media_type="application/pdf",
+            headers={"Content-Disposition": 'attachment; filename="GramSetu_Filled_Form.pdf"'},
+        )
+    return resp.json()

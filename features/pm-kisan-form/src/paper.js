@@ -68,20 +68,20 @@ export function createPaper(host, edit) {
       }
     }
   }
-  return async function update(template, values, fields, current, draft, lang) {
+  return async function update(template, values, fields, current, draft, lang, photoDataUrl = '') {
     state = {fields,current,draft,lang,values};
     const scroll = current?.id !== previous;
     previous = current?.id;
     host.hidden = !template;
     if (!template) { revision++; lastKey=undefined; painted={}; sheets.replaceChildren(); return; }
     paint(scroll);
-    const key = JSON.stringify(values);
+    const key = `${JSON.stringify(values)}|${photoDataUrl || ''}`;
     if (key === lastKey) return;
     lastKey = key;
     const token = ++revision;
     const snapshot={...values};
     try {
-      const bytes=Object.keys(snapshot).length ? await previewPdf(template,snapshot) : template;
+      const bytes=(Object.keys(snapshot).length || photoDataUrl) ? await previewPdf(template,snapshot,photoDataUrl) : template;
       if(token!==revision)return;
       const canvases = await renderApplication(bytes);
       if (token !== revision) return;

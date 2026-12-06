@@ -29,7 +29,50 @@ function toWinAnsiSafe(text) {
     .trim();
 }
 
-export async function stampDynamicPdf(originalBytes, fields, values = {}) {
+function dataUrlToBytes(dataUrl) {
+  const raw = String(dataUrl || '');
+  const commaIdx = raw.indexOf(',');
+  if (commaIdx < 0) return null;
+  const header = raw.slice(0, commaIdx).toLowerCase();
+  const b64 = raw.slice(commaIdx + 1);
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return { bytes, isJpg: /image\/jpe?g/.test(header), isPng: /image\/png/.test(header) };
+}
+
+async function embedPhotoInBox(doc, page, photoDataUrl, box) {
+  if (!photoDataUrl || !String(photoDataUrl).startsWith('data:image/')) return;
+  const parsed = dataUrlToBytes(photoDataUrl);
+  if (!parsed?.bytes?.length) return;
+
+  let embedded = null;
+  try {
+    embedded = parsed.isJpg ? await doc.embedJpg(parsed.bytes) : await doc.embedPng(parsed.bytes);
+  } catch {
+    try {
+      embedded = parsed.isJpg ? await doc.embedPng(parsed.bytes) : await doc.embedJpg(parsed.bytes);
+    } catch {
+      return;
+    }
+  }
+  if (!embedded) return;
+
+  const { x, y, width, height } = box;
+  page.drawRectangle({ x, y, width, height, color: rgb(1, 1, 1) });
+  const pad = 2;
+  const maxW = Math.max(8, width - pad * 2);
+  const maxH = Math.max(8, height - pad * 2);
+  const dims = embedded.scaleToFit(maxW, maxH);
+  page.drawImage(embedded, {
+    x: x + pad + (maxW - dims.width) / 2,
+    y: y + pad + (maxH - dims.height) / 2,
+    width: dims.width,
+    height: dims.height,
+  });
+}
+
+export async function stampDynamicPdf(originalBytes, fields, values = {}, photoDataUrl = '') {
   const doc = await PDFDocument.load(originalBytes);
   const font = await doc.embedFont(StandardFonts.Helvetica);
   const pages = doc.getPages();
@@ -89,6 +132,20 @@ export async function stampDynamicPdf(originalBytes, fields, values = {}) {
       });
     }
   }
+  if (photoDataUrl) {
+    const photoField = (fields || []).find(f => /photo/i.test(`${f?.id || ''} ${f?.label || ''}`) && Array.isArray(f?.box_2d) && f.box_2d.length === 4);
+    if (photoField) {
+      const pageIndex = Math.min(Math.max(0, Math.round(Number(photoField.page) || 1) - 1), pages.length - 1);
+      const pdfPage = pages[pageIndex];
+      const media = pdfPage.getCropBox() || pdfPage.getMediaBox();
+      const [ymin, xmin, ymax, xmax] = photoField.box_2d.map(Number).map(v => Math.min(1000, Math.max(0, v)));
+      const bx = media.x + (xmin / 1000) * media.width;
+      const by = media.y + media.height - (ymax / 1000) * media.height;
+      const bw = Math.max(20, ((xmax - xmin) / 1000) * media.width);
+      const bh = Math.max(20, ((ymax - ymin) / 1000) * media.height);
+      await embedPhotoInBox(doc, pdfPage, photoDataUrl, { x: bx, y: by, width: bw, height: bh });
+    }
+  }
   return doc.save();
 }
 export const pageOne = {
@@ -126,37 +183,46 @@ function wrap(value, font, size, width) {
   return output;
 }
 
-export async function exportFilledPdf(template, values) {
+export async function exportFilledPdf(template, values, photoDataUrl = '') {
   await checkTemplate(template);
   if (questions(values).some(f => validate(f, values[f.id], values)) || printErrors(values).length) {
     throw new Error('Complete and validate the English-letter review before exporting.');
   }
-  return drawApplication(template, values);
+  return drawApplication(template, values, photoDataUrl);
 }
 
-export async function stampCalibratedPdf(template, answers) {
+export async function stampCalibratedPdf(template, answers, photoDataUrl = '') {
   const safe = {};
   for (const [k, v] of Object.entries(answers || {})) {
     const clean = toWinAnsiSafe(v);
     if (clean) safe[k] = clean;
   }
-  return drawApplication(template, safe);
+  return drawApplication(template, safe, photoDataUrl);
 }
 
-export async function previewPdf(template, answers) {
+export async function previewPdf(template, answers, photoDataUrl = '') {
   const values = { ...answers };
   for (const key of Object.keys(values)) {
     if (/aadhaar$|^account/i.test(key)) values[key] = '**** ' + values[key].slice(-4);
     else values[key] = values[key].replace(/[^\x20-\x7e]/g, '?');
   }
-  return drawApplication(template, values);
+  return drawApplication(template, values, photoDataUrl);
 }
 
-async function drawApplication(template, values) {
+async function drawApplication(template, values, photoDataUrl = '') {
   const doc = await PDFDocument.load(template);
   const font = await doc.embedFont(StandardFonts.Helvetica);
   const bold = await doc.embedFont(StandardFonts.HelveticaBold);
   const [one, two] = doc.getPages();
+  // Passport-size photograph box on PM-KISAN Page 1 (Rect(455.25, 114.0, 539.20, 225.0) top-down)
+  if (photoDataUrl) {
+    await embedPhotoInBox(doc, one, photoDataUrl, {
+      x: 456.75,
+      y: one.getHeight() - 223.5,
+      width: 81.0,
+      height: 108.0,
+    });
+  }
   const extras = [];
   const put = (page, label, value, [x, y, width], lines = 1) => {
     if (!value) return;

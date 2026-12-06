@@ -113,8 +113,8 @@ export default function VoiceIntakeTab({
   }
 
   return (
-    <div className="gs-tab-stack">
-      <section className="gs-card gs-card-hero">
+    <div className="gs-tab-stack gs-first-page-animate">
+      <section className="gs-card gs-card-hero gs-hero-animate">
         <div className="gs-hero-head">
           <h2>Speak About Your Family</h2>
           <p className="gs-muted">
@@ -137,14 +137,18 @@ export default function VoiceIntakeTab({
         </div>
 
         <div className="gs-mic-stage">
-          <button
-            type="button"
-            className={`gs-mic-circle ${listening ? 'listening' : ''}`}
-            onClick={toggleListening}
-            aria-pressed={listening}
-          >
-            {listening ? <MicOff size={36} /> : <Mic size={36} />}
-          </button>
+          <div className={`gs-mic-orb-wrap ${listening ? 'listening' : ''}`}>
+            <span className="gs-mic-ring ring-1" aria-hidden="true" />
+            <span className="gs-mic-ring ring-2" aria-hidden="true" />
+            <button
+              type="button"
+              className={`gs-mic-circle ${listening ? 'listening' : ''}`}
+              onClick={toggleListening}
+              aria-pressed={listening}
+            >
+              {listening ? <MicOff size={36} /> : <Mic size={36} />}
+            </button>
+          </div>
           <p className="gs-mic-caption">
             {listening ? `Listening (${language})… Tap to Stop` : 'Tap Microphone to Speak'}
           </p>
@@ -185,7 +189,7 @@ export default function VoiceIntakeTab({
         </button>
       </section>
 
-      <section className="gs-card">
+      <section className="gs-card gs-samples-animate">
         <div className="gs-section-title-row">
           <h3>1-Tap Sample Family Prompts</h3>
           <span className="gs-pill-soft">Instant Demo</span>

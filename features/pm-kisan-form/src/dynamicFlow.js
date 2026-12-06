@@ -68,7 +68,49 @@ export function createDynamicFlow({
   let previewRevision = 0;
   let previewTimer = null;
   let zoom = 100;
+  let externalPrefill = {};
+  let externalPhotoDataUrl = '';
   const localizedPrompts = new Map();
+
+  function matchExternalPrefillValue(field, prefill) {
+    if (!prefill || !field) return '';
+    const direct = prefill[field.id];
+    if (direct && String(direct).trim()) return String(direct).trim();
+    const label = String(field.label || '').toLowerCase();
+    const aliasGroups = [
+      [/name|applicant|farmer|holder/, ['name', 'full_name', 'holder']],
+      [/father|husband|guardian|spouse/, ['guardian', 'father_spouse_name']],
+      [/birth|dob/, ['dob']],
+      [/gender|sex/, ['gender']],
+      [/aadhaar/, ['aadhaar', 'aadhaar_number']],
+      [/pan/, ['pan', 'pan_number']],
+      [/mobile|phone/, ['mobile', 'mobile_number']],
+      [/address|locality|street|house/, ['address', 'street_locality', 'house_building']],
+      [/village|panchayat/, ['village', 'street_locality']],
+      [/taluk|tehsil|block/, ['tehsil', 'taluk', 'block']],
+      [/district/, ['district']],
+      [/pin/, ['pin', 'pin_code']],
+      [/category|caste/, ['category', 'social_category', 'caste_category']],
+      [/ifsc/, ['ifsc', 'ifsc_code']],
+      [/account/, ['account', 'bank_account_number', 'bank_account']],
+    ];
+    for (const [re, keys] of aliasGroups) {
+      if (!re.test(label) && !re.test(String(field.id || '').toLowerCase())) continue;
+      for (const k of keys) {
+        if (prefill[k] && String(prefill[k]).trim()) return String(prefill[k]).trim();
+      }
+    }
+    return '';
+  }
+
+  function applyExternalPrefillToFields() {
+    if (!fields.length || !externalPrefill || !Object.keys(externalPrefill).length) return;
+    for (const f of fields) {
+      if (String(values[f.id] || '').trim()) continue;
+      const val = matchExternalPrefillValue(f, externalPrefill);
+      if (val) values[f.id] = val;
+    }
+  }
 
   const effectiveKey = () => getGeminiApiKey(sessionApiKey);
 
@@ -187,9 +229,9 @@ export function createDynamicFlow({
     paperHost.hidden = false;
     const token = ++previewRevision;
     try {
-      const hasValues = Object.values(values).some(v => String(v || '').trim());
+      const hasValues = Boolean(externalPhotoDataUrl) || Object.values(values).some(v => String(v || '').trim());
       const bytes = hasValues && fields.length
-        ? await stampDynamicPdf(pdf.bytes, fields, values)
+        ? await stampDynamicPdf(pdf.bytes, fields, values, externalPhotoDataUrl)
         : pdf.bytes;
       if (!active || token !== previewRevision) return;
       const canvases = await renderAllPdfPages(bytes);
@@ -550,8 +592,10 @@ export function createDynamicFlow({
       });
       if (!active) return;
       fields = result.fields;
+      applyExternalPrefillToFields();
       modelUsed = result.model;
-      activeIndex = 0;
+      const firstUnfilled = nextUnfilledIndex(0);
+      activeIndex = firstUnfilled >= 0 ? firstUnfilled : 0;
       pendingConfirm = null;
       noVoiceReprompts = 0;
       phase = 'paused';
@@ -778,7 +822,7 @@ export function createDynamicFlow({
       feedback.textContent = '';
       downloadBtn.disabled = true;
       try {
-        const bytes = await stampDynamicPdf(pdf.bytes, fields, values);
+        const bytes = await stampDynamicPdf(pdf.bytes, fields, values, externalPhotoDataUrl);
         if (!active) return;
         onDownload(bytes, outName);
       } catch (error) {
@@ -798,6 +842,17 @@ export function createDynamicFlow({
   }
 
   return {
+    setExternalPrefill(prefillMap = {}, photoUrl = '') {
+      externalPrefill = prefillMap || {};
+      if (photoUrl) externalPhotoDataUrl = photoUrl;
+      if (fields.length) {
+        applyExternalPrefillToFields();
+        const firstUnfilled = nextUnfilledIndex(0);
+        if (firstUnfilled >= 0) activeIndex = firstUnfilled;
+        render();
+        schedulePreview(true);
+      }
+    },
     setInterim(text) {
       if (!active) return;
       interimTranscript = String(text || '').trim();

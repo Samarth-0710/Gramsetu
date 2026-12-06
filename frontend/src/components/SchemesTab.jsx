@@ -11,6 +11,7 @@ export default function SchemesTab({
   matchSource,
   onPrepareKit,
   onOpenVoiceForm,
+  onOpenSchemeForm,
   onGoToVoice,
 }) {
   const schemes = matchResult?.matched_schemes || [];
@@ -112,6 +113,15 @@ export default function SchemesTab({
                 <div className="gs-scheme-actions">
                   <button
                     type="button"
+                    className="gs-btn-primary"
+                    onClick={() => (onOpenSchemeForm ? onOpenSchemeForm(scheme) : onOpenVoiceForm(scheme))}
+                  >
+                    <FileText size={16} />
+                    <span>Fill Form &amp; Upload Docs</span>
+                    <ArrowRight size={15} />
+                  </button>
+                  <button
+                    type="button"
                     className="gs-btn-secondary"
                     onClick={() => onOpenVoiceForm(scheme)}
                   >
@@ -120,11 +130,10 @@ export default function SchemesTab({
                   </button>
                   <button
                     type="button"
-                    className="gs-btn-primary"
+                    className="gs-btn-secondary"
                     onClick={() => onPrepareKit(scheme)}
                   >
                     <span>Prepare Grama One Kit</span>
-                    <ArrowRight size={16} />
                   </button>
                 </div>
               </article>

@@ -60,6 +60,11 @@ export default defineConfig(({ mode }) => {
       fs: {
         allow: [repoRootDir],
       },
+      proxy: {
+        '/api': { target: 'http://127.0.0.1:8000', changeOrigin: true },
+        '/inspect-pdf': { target: 'http://127.0.0.1:8000', changeOrigin: true },
+        '/fill-pdf': { target: 'http://127.0.0.1:8000', changeOrigin: true },
+      },
     },
     build: {
       rollupOptions: {

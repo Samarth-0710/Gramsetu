@@ -5,7 +5,7 @@ import { choiceLabel, normalize, validate, missingFields, printErrors } from './
 import { createVoice, concisePrompt, LOCALES } from './voice.js';
 import { createPaper } from './paper.js';
 import { command, readback } from './commands.js';
-import { exportFilledPdf, filledPdfFilename, stampCalibratedPdf } from './pdf.js';
+import { exportFilledPdf, filledPdfFilename, isFixedTemplate, stampCalibratedPdf } from './pdf.js';
 import { createDynamicFlow } from './dynamicFlow.js';
 import { getGeminiApiKey, missingApiKeyMessage, normalizeAnswerWithGemini, normalizeDatePart, setSessionGeminiApiKey } from './gemini.js';
 
@@ -40,8 +40,10 @@ function download(bytes, type, filename) {
 export function mountRegistration(root, { onReviewed } = {}) {
   let template;
   let lastLoadedPdf;
+  let formStatusNode;
   let mode = 'calibrated';
   let values = {};
+  let photoDataUrl = '';
   let lang = 'en';
   let current;
   let paused = true;
@@ -152,6 +154,83 @@ export function mountRegistration(root, { onReviewed } = {}) {
     if (mode === 'calibrated') renderWizard();
   };
   document.addEventListener('visibilitychange', onVisibility);
+
+  function applyExternalPrefill(prefill = {}) {
+    if (!prefill || typeof prefill !== 'object') return;
+    const raw = prefill.rawValues || {};
+    const mapped = prefill.values || {};
+    const merged = { ...raw, ...mapped };
+    dynamicFlow.setExternalPrefill(merged, prefill.photoDataUrl || '');
+
+    let updatedAny = false;
+    if (prefill.photoDataUrl && prefill.photoDataUrl !== photoDataUrl) {
+      photoDataUrl = prefill.photoDataUrl;
+      updatedAny = true;
+    }
+
+    if (prefill.lang) {
+      lang = String(prefill.lang).startsWith('kn') ? 'kn' : 'en';
+    }
+
+    const fieldAliases = {
+      name: merged.name || merged.full_name,
+      guardian: merged.guardian || merged.father_spouse_name,
+      dob: merged.dob,
+      gender: merged.gender,
+      aadhaar: merged.aadhaar || merged.aadhaar_number,
+      mobile: merged.mobile || merged.mobile_number,
+      address: merged.address || [merged.house_building, merged.street_locality].filter(Boolean).join(', '),
+      village: merged.village || merged.street_locality,
+      tehsil: merged.tehsil || merged.taluk,
+      block: merged.block || merged.taluk,
+      district: merged.district,
+      pin: merged.pin || merged.pin_code,
+      category: merged.category || (/obc|cat/i.test(merged.social_category || merged.caste_category || '') ? 'OBC' : merged.social_category || merged.caste_category),
+      branch: merged.branch,
+      holder: merged.holder || merged.full_name || merged.name,
+      ifsc: merged.ifsc || merged.ifsc_code,
+      account: merged.account || merged.bank_account_number || merged.bank_account,
+      salutation: merged.salutation,
+      relationship: merged.relationship,
+    };
+
+    const allDefs = questions(values);
+    for (const [id, rawVal] of Object.entries(fieldAliases)) {
+      if (!rawVal || !String(rawVal).trim()) continue;
+      if (String(values[id] || '').trim()) continue; // never overwrite existing filled values
+      const fieldDef = allDefs.find(f => f.id === id);
+      if (!fieldDef) continue;
+      const norm = normalize(fieldDef, String(rawVal).trim());
+      if (!validate(fieldDef, norm, values)) {
+        values = { ...values, [id]: norm };
+        locked.add(id);
+        skipped.delete(id);
+        deferred.delete(id);
+        updatedAny = true;
+      }
+    }
+    if (values.account && !values.accountAgain) {
+      values = { ...values, accountAgain: values.account };
+      locked.add('accountAgain');
+      updatedAny = true;
+    }
+    if (updatedAny || prefill.lang) {
+      attested = false;
+      renderCandidates();
+      renderWizard();
+    }
+    if (!template && !lastLoadedPdf && mode === 'calibrated') {
+      void autoLoadDefaultKisanPdf();
+    }
+  }
+
+  const onExternalPrefillMsg = event => {
+    if (event.origin !== window.location.origin) return;
+    if (event.data?.type === 'gramsetu:prefill') {
+      applyExternalPrefill(event.data);
+    }
+  };
+  window.addEventListener('message', onExternalPrefillMsg);
   const groups = () => candidateGroups([...documents.values()].flat());
   const conflicts = () => new Set(groups().filter(g => g.conflict && !locked.has(g.id) && g.id !== 'age').map(g => g.id));
   const pending = () => missingFields(values, skipped, conflicts());
@@ -184,6 +263,7 @@ export function mountRegistration(root, { onReviewed } = {}) {
     input.id = `upload-${slot}`;
     title.htmlFor = input.id;
     const status = live('small');
+    if (slot === 'form') formStatusNode = status;
     const preview = make('div', '', 'preview');
     const dynamicToggleWrap = slot === 'form' ? make('div', '', 'buttons') : null;
     const resetFile = () => {
@@ -637,7 +717,7 @@ export function mountRegistration(root, { onReviewed } = {}) {
       return;
     }
     area.hidden = false;
-    const hasFilled = Object.values(values).some(v => String(v || '').trim());
+    const hasFilled = Boolean(photoDataUrl) || Object.values(values).some(v => String(v || '').trim());
     const outName = filledPdfFilename(lastLoadedPdf?.name || 'registration form.pdf');
     const wrap = make('div', '', 'dynamic-export');
     const feedback = live('error');
@@ -645,13 +725,13 @@ export function mountRegistration(root, { onReviewed } = {}) {
       feedback.textContent = '';
       dlBtn.disabled = true;
       try {
-        const bytes = await stampCalibratedPdf(template, values);
+        const bytes = await stampCalibratedPdf(template, values, photoDataUrl);
         if (!active) return;
         download(bytes, 'application/pdf', outName);
       } catch (error) {
         feedback.textContent = error.message || 'Could not generate filled PDF.';
       } finally {
-        dlBtn.disabled = !template || !Object.values(values).some(v => String(v || '').trim());
+        dlBtn.disabled = !template || !(Boolean(photoDataUrl) || Object.values(values).some(v => String(v || '').trim()));
       }
     }, 'primary');
     dlBtn.disabled = !hasFilled;
@@ -676,7 +756,7 @@ export function mountRegistration(root, { onReviewed } = {}) {
   }
   function renderWizard() {
     const all = questions(values);
-    paper(template,values,all,reviewing?null:current,draft,lang);
+    paper(template,values,all,reviewing?null:current,draft,lang,photoDataUrl);
     const issues = pending();
     const selected = all.length - issues.length;
     const bar = make('progress');
@@ -688,7 +768,17 @@ export function mountRegistration(root, { onReviewed } = {}) {
     target.replaceChildren();
     renderGuidedDownload();
     if (reviewing) { renderReview(target, all, issues); return; }
-    if (!current) { target.append(make('p', 'Choose a language to start.', 'muted')); return; }
+    if (!current) {
+      target.append(make('p', Object.keys(values).length ? 'Choose a language to answer the remaining questions by voice, or review your pre-filled OCR answers.' : 'Choose a language to start.', 'muted'));
+      if (Object.keys(values).length) {
+        target.append(button('Review / Edit Pre-Filled Answers', () => {
+          reviewing = true;
+          voice.stop();
+          renderWizard();
+        }, 'secondary'));
+      }
+      return;
+    }
 
     const title = make('h3', label(current));
     title.id = 'question-title';
@@ -705,7 +795,7 @@ export function mountRegistration(root, { onReviewed } = {}) {
     input.hidden=!typing;
     input.oninput = () => {
       draft = input.value;
-      paper(template,values,all,current,draft,lang);
+      paper(template,values,all,current,draft,lang,photoDataUrl);
       renderGuidedDownload();
     };
     const controls = make('div', '', 'buttons');
@@ -840,7 +930,7 @@ export function mountRegistration(root, { onReviewed } = {}) {
       const snapshot = { ...values };
       submit.disabled = true;
       try {
-        const bytes = await exportFilledPdf(template, snapshot);
+        const bytes = await exportFilledPdf(template, snapshot, photoDataUrl);
         if (!active) return;
         download(bytes, 'application/pdf', 'PM-KISAN-completed.pdf');
         onReviewed?.(reviewedData(snapshot));
@@ -855,6 +945,7 @@ export function mountRegistration(root, { onReviewed } = {}) {
     active = false;
     clearTimeout(silenceTimer);
     document.removeEventListener('visibilitychange', onVisibility);
+    window.removeEventListener('message', onExternalPrefillMsg);
     dynamicFlow.dispose();
     voice.stop();
     refreshes.forEach(reset => reset());
@@ -867,7 +958,30 @@ export function mountRegistration(root, { onReviewed } = {}) {
       mountRegistration(root, { onReviewed });
     }
   }, 'quiet'));
+  async function autoLoadDefaultKisanPdf() {
+    if (!active || template || lastLoadedPdf || busy.has('form')) return;
+    try {
+      const sample = await loadSampleFormFile();
+      const bytes = new Uint8Array(await sample.arrayBuffer());
+      if (!active || template || lastLoadedPdf) return;
+      if (!(await isFixedTemplate(bytes))) return;
+      template = bytes;
+      lastLoadedPdf = { name: 'Kisan.pdf', bytes, isCalibratedTemplate: true };
+      setMode('calibrated');
+      if (formStatusNode) formStatusNode.textContent = 'Kisan.pdf · template auto-loaded';
+      renderWizard();
+    } catch {
+      // Ignore if template asset cannot be fetched
+    }
+  }
+  try {
+    const savedPrefill = sessionStorage.getItem('gramsetu:voiceFormPrefill');
+    if (savedPrefill) applyExternalPrefill(JSON.parse(savedPrefill));
+  } catch {
+    // ignore storage read errors
+  }
   renderCandidates();
   renderWizard();
+  void autoLoadDefaultKisanPdf();
   return { dispose };
 }

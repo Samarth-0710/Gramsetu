@@ -54,8 +54,8 @@ const SCHEME_CATALOG = [
     sla_days: 30,
     required_documents: [
       'Aadhaar Card',
+      'PAN Card',
       'RTC / Pahani / Land Record',
-      'Aadhaar-Seeded Bank Account',
     ],
     supports_voice_form: true,
   },
